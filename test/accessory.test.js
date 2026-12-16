@@ -46,6 +46,8 @@ function createFixture(t, config = {}, propertyValues = {}) {
         { siid: 3, piid: 2, value: propertyValues.status ?? 1 },
         { siid: 2, piid: 1, value: propertyValues.battery ?? 80 },
         { siid: 18, piid: 6, value: propertyValues.cleaningMode ?? 3 },
+        { siid: 18, piid: 9, value: propertyValues.waterBox ?? 0 },
+        { siid: 18, piid: 20, value: propertyValues.waterLevel ?? 2 },
         { siid: 26, piid: 1, value: propertyValues.mainBrushTime ?? 270 },
         { siid: 26, piid: 2, value: propertyValues.mainBrushLife ?? 90 },
         { siid: 27, piid: 2, value: propertyValues.filterTime ?? 120 },
@@ -599,4 +601,64 @@ test('does not mark vacuum offline when Matter update fails after a successful v
   await controller.updateStatus(false, false);
   assert.equal(updates[0].payload.operationalState, 1);
   assert.deepEqual(updates[0].payload.operationalError, { errorStateId: 0 });
+});
+
+test('does not poll water properties or allow mop modes when enableMopModes is disabled', async t => {
+  const { accessory, controller, propRequests } = createFixture(t);
+
+  await controller.updateStatus();
+  assert.equal(propRequests[0].some(p => p.siid === 18 && (p.piid === 9 || p.piid === 20)), false);
+  await assert.rejects(accessory.handlers.rvcCleanMode.changeToMode({ newMode: 4 }), /Unsupported clean mode/);
+});
+
+test('supports Vacuum & Mop modes, reapplies suction + water flow, and maps mop polling state', async t => {
+  let now = 100_000;
+  t.mock.method(Date, 'now', () => now);
+  const { accessory, actions, clientCalls, controller, matter, propRequests, propertyValues, updates } = createFixture(
+    t,
+    { enableMopModes: true, roomCleanRepeats: 1, roomCleanSuction: 2 },
+    { status: 13, cleaningMode: 2, waterBox: 1, waterLevel: 3 },
+  );
+
+  // Poll with waterBox=1 and waterLevel=3 maps to mode 6 (Vacuum & Mop High)
+  await controller.updateStatus();
+  assert.equal(propRequests[0].some(p => p.siid === 18 && p.piid === 9), true);
+  assert.equal(propRequests[0].some(p => p.siid === 18 && p.piid === 20), true);
+  assert.deepEqual(updates.find(u => u.cluster === 'rvcCleanMode')?.payload, { currentMode: 6 });
+
+  // Detaching water tank maps back to vacuum suction mode
+  propertyValues.waterBox = 0;
+  updates.length = 0;
+  await controller.updateStatus();
+  assert.deepEqual(updates.find(u => u.cluster === 'rvcCleanMode')?.payload, { currentMode: 2 });
+
+  // Selecting Vacuum & Mop (Medium) sets both suction=2 and waterLevel=2
+  clientCalls.length = 0;
+  await accessory.handlers.rvcCleanMode.changeToMode({ newMode: 5 });
+  assert.deepEqual(clientCalls, [
+    { method: 'setProperty', args: [18, 6, 2] },
+    { method: 'setProperty', args: [18, 20, 2] },
+  ]);
+
+  // After 5s window, starting a clean reapplies both suction and waterLevel
+  now += 6000;
+  clientCalls.length = 0;
+  await accessory.handlers.rvcRunMode.changeToMode({ newMode: 1 });
+  assert.deepEqual(clientCalls, [
+    { method: 'setProperty', args: [18, 6, 2] },
+    { method: 'setProperty', args: [18, 20, 2] },
+    { method: 'doAction', args: [3, 1] },
+  ]);
+
+  // Room cleaning with Vacuum & Mop (Low) sets [id, repeats, suction=1, waterLevel=1, 1]
+  accessory.clusters = { serviceArea: {} };
+  const matterState = { selectedAreas: [4] };
+  matter.getAccessoryState = async () => matterState;
+  actions.length = 0;
+  await accessory.handlers.rvcCleanMode.changeToMode({ newMode: 4 });
+  await accessory.handlers.rvcRunMode.changeToMode({ newMode: 1 });
+  assert.deepEqual(actions, [[18, 1, [
+    { piid: 1, value: 18 },
+    { piid: 21, value: JSON.stringify({ selects: [[4, 1, 1, 1, 1]] }) },
+  ]]]);
 });

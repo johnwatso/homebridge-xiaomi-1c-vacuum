@@ -89,11 +89,24 @@
         "default": false,
         "description": "Add a momentary Return to Dock control to the Matter bridge for Home tiles, scenes and automations."
       },
+      "enableMopModes": {
+        "title": "Enable Vacuum & Mop Modes",
+        "type": "boolean",
+        "default": false,
+        "description": "Expose Vacuum & Mop clean modes (Low, Medium, High water flow) in Apple Home for use with the 1C mop attachment."
+      },
       "enableRoomCleaning": {
         "title": "Enable Room Cleaning (Experimental)",
         "type": "boolean",
         "default": false,
         "description": "EXPERIMENTAL: expose the rooms configured below as Matter service areas so a controller can start a room-by-room clean. Requires the vacuum to have a saved map with segmented rooms; on firmware that does not persist maps this may not work. Leave off to keep the plugin's default behaviour unchanged."
+      },
+      "mapName": {
+        "title": "Map Name",
+        "type": "string",
+        "default": "Main Floor",
+        "condition": { "functionBody": "return model.enableRoomCleaning === true;" },
+        "description": "Friendly name of your saved floor map exposed to Matter controllers."
       },
       "rooms": {
         "title": "Rooms",
@@ -114,6 +127,44 @@
               "type": "string",
               "required": true,
               "description": "Friendly name shown in your controller (e.g. Kitchen)."
+            },
+            "areaType": {
+              "title": "Room Type (Optional)",
+              "type": "string",
+              "default": "",
+              "oneOf": [
+                { "title": "Auto-detect from name", "enum": [""] },
+                { "title": "Bathroom", "enum": ["Bathroom"] },
+                { "title": "Bedroom", "enum": ["Bedroom"] },
+                { "title": "Closet", "enum": ["Closet"] },
+                { "title": "Corridor", "enum": ["Corridor"] },
+                { "title": "Dining Room", "enum": ["Dining"] },
+                { "title": "Ensuite", "enum": ["Ensuite"] },
+                { "title": "Entryway", "enum": ["Entryway"] },
+                { "title": "Family Room", "enum": ["FamilyRoom"] },
+                { "title": "Garage", "enum": ["Garage"] },
+                { "title": "Guest Bedroom", "enum": ["GuestBedroom"] },
+                { "title": "Hallway", "enum": ["Hallway"] },
+                { "title": "Kids Bedroom", "enum": ["KidsBedroom"] },
+                { "title": "Kitchen", "enum": ["Kitchen"] },
+                { "title": "Laundry Room", "enum": ["LaundryRoom"] },
+                { "title": "Living Room", "enum": ["LivingRoom"] },
+                { "title": "Lounge", "enum": ["Lounge"] },
+                { "title": "Office", "enum": ["Office"] },
+                { "title": "Pantry", "enum": ["Pantry"] },
+                { "title": "Play Room", "enum": ["PlayRoom"] },
+                { "title": "Primary Bathroom", "enum": ["PrimaryBathroom"] },
+                { "title": "Primary Bedroom", "enum": ["PrimaryBedroom"] },
+                { "title": "Storage Room", "enum": ["StorageRoom"] },
+                { "title": "Study", "enum": ["Study"] },
+                { "title": "Toilet", "enum": ["Toilet"] }
+              ],
+              "description": "Matter room type used for Apple Home room icons and Siri matching. Leave on auto-detect to infer from the room name."
+            },
+            "floorNumber": {
+              "title": "Floor Number (Optional)",
+              "type": "integer",
+              "description": "Optional floor number metadata for Matter controllers (e.g. 1)."
             }
           }
         }

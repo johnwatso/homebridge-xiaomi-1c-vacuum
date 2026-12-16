@@ -124,8 +124,11 @@ If you use Mi Home's manual remote control to move the vacuum away from its dock
 
 If Apple Home still shows an old state, wait a few seconds after moving the vacuum before asking Siri. For a dedicated Home tile, enable **Show Return to Dock Switch** (`enableReturnToDockSwitch`) and restart the plugin. The tile is a Matter outlet named **Return to Dock** on the Homebridge Matter bridge. If you paired only the vacuum, also pair that bridge with Home. Turn the tile on to send the vacuum home. It switches itself off after the command succeeds and can be used in scenes and automations.
 
+## Vacuum & Mop modes
+Enable **Enable Vacuum & Mop Modes** (`enableMopModes`) if you use the 1C mop attachment. This exposes **Vacuum & Mop (Low / Medium / High)** clean modes in Apple Home alongside the standard vacuum suction levels, controlling both suction and water flow (`siid 18, piid 20`).
+
 ## Room cleaning
-Enable **Room Cleaning (Experimental)** and configure the room IDs from the vacuum’s saved map. Select the rooms in your Matter controller, then press Start. You can edit the selection before starting. Clear it to return to whole-home cleaning. Room runs use the configured room suction and repeat count.
+Enable **Room Cleaning (Experimental)** and configure the room IDs from the vacuum’s saved map (plus an optional **Map Name**, **Room Type**, and **Floor Number**—room types are auto-detected from names like Kitchen, Bedroom, or Hallway when left unset). Select the rooms in your Matter controller, then press Start. You can edit the selection before starting. Clear it to return to whole-home cleaning. Room runs use the configured room suction and repeat count (or the active Apple Home clean mode if just selected).
 
 ## Support
 If you run into setup problems, local miIO timeouts, Homebridge/Matter pairing issues, or model-specific quirks, please open a [GitHub issue](https://github.com/johnwatso/homebridge-xiaomi-1c-vacuum/issues).

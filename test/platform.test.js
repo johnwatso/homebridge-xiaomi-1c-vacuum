@@ -123,3 +123,64 @@ test('validates rooms config and cleans up timers and client on shutdown', async
   // Shutdown cleared dockResetTimer and vacuum polling timer; advancing timers shouldn't trigger calls
   t.mock.timers.tick(5000);
 });
+
+test('registers clean modes for mop option and populates ServiceArea maps and areaTypes', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  t.mock.method(XiaomiLocalClient.prototype, 'getDeviceInfo', async () => ({}));
+  const { api, log, registered } = createPlatformApi(t);
+
+  // Default: vacuum-only 4 modes
+  const vacuumOnly = new OneCMatterPlatform(log, {
+    ip: '192.0.2.1',
+    token: '0'.repeat(32),
+    deviceId: '123',
+  }, api);
+  await vacuumOnly.discoverDevices();
+  assert.equal(registered[0].clusters.rvcCleanMode.supportedModes.length, 4);
+  assert.equal('suction' in registered[0].clusters.rvcCleanMode.supportedModes[0], false);
+
+  // With enableMopModes and room cleaning + areaTypes + mapName
+  registered.length = 0;
+  const withMopAndRooms = new OneCMatterPlatform(log, {
+    ip: '192.0.2.1',
+    token: '0'.repeat(32),
+    deviceId: '123',
+    enableMopModes: true,
+    enableRoomCleaning: true,
+    mapName: 'Upstairs',
+    rooms: [
+      { id: 1, name: 'Kitchen' },
+      { id: 2, name: 'Master Bedroom', floorNumber: 2 },
+      { id: 3, name: 'Nook', areaType: 'Study' },
+      { id: 4, name: 'Sun Spot' },
+    ],
+  }, api);
+  await withMopAndRooms.discoverDevices();
+
+  const modes = registered[0].clusters.rvcCleanMode.supportedModes;
+  assert.equal(modes.length, 7);
+  assert.deepEqual(modes.slice(4).map(m => ({ label: m.label, mode: m.mode, tags: m.modeTags.map(tag => tag.value) })), [
+    { label: 'Vacuum & Mop (Low)', mode: 4, tags: [6, 16385, 16386] },
+    { label: 'Vacuum & Mop (Medium)', mode: 5, tags: [0, 16385, 16386] },
+    { label: 'Vacuum & Mop (High)', mode: 6, tags: [7, 16385, 16386] },
+  ]);
+  assert.equal('waterLevel' in modes[4], false);
+
+  const sa = registered[0].clusters.serviceArea;
+  assert.deepEqual(sa.supportedMaps, [{ mapId: 1, name: 'Upstairs' }]);
+  assert.deepEqual(
+    sa.supportedAreas.map(a => ({
+      areaId: a.areaId,
+      mapId: a.mapId,
+      name: a.areaInfo.locationInfo.locationName,
+      floor: a.areaInfo.locationInfo.floorNumber,
+      areaType: a.areaInfo.locationInfo.areaType,
+    })),
+    [
+      { areaId: 1, mapId: 1, name: 'Kitchen', floor: null, areaType: 47 },
+      { areaId: 2, mapId: 1, name: 'Master Bedroom', floor: 2, areaType: 69 },
+      { areaId: 3, mapId: 1, name: 'Nook', floor: null, areaType: 88 },
+      { areaId: 4, mapId: 1, name: 'Sun Spot', floor: null, areaType: null },
+    ],
+  );
+});

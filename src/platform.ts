@@ -2,7 +2,7 @@ import { API, DynamicPlatformPlugin, Logger, MatterAccessory, PlatformAccessory,
 import { isIP } from 'node:net';
 import { OneCVacuumAccessory } from './accessory.js';
 import { XiaomiLocalClient } from './mi-local.js';
-import { SUCTION_MODES } from './miot-spec.js';
+import { getSupportedCleanModes, resolveAreaType, toMatterCleanModes } from './miot-spec.js';
 
 const STARTUP_INFO_TIMEOUT_MS = 3000;
 const STARTUP_INFO_RETRIES = 2;
@@ -11,6 +11,8 @@ const DEFAULT_MATTER_UPDATE_TIMEOUT_MS = 10000;
 interface ValidatedRoom {
   areaId: number;
   name: string;
+  areaType: number | null;
+  floorNumber: number | null;
 }
 
 export class OneCMatterPlatform implements DynamicPlatformPlugin {
@@ -87,7 +89,14 @@ export class OneCMatterPlatform implements DynamicPlatformPlugin {
       }
 
       seenIds.add(rawId);
-      valid.push({ areaId: rawId, name: rawName });
+      const rawFloor = (room as { floorNumber?: unknown }).floorNumber;
+      const floorNumber =
+        (typeof rawFloor === 'number' || (typeof rawFloor === 'string' && rawFloor.trim() !== '')) &&
+        Number.isInteger(Number(rawFloor))
+          ? Number(rawFloor)
+          : null;
+      const areaType = resolveAreaType(rawName, (room as { areaType?: unknown }).areaType);
+      valid.push({ areaId: rawId, name: rawName, areaType, floorNumber });
     }
 
     return valid;
@@ -208,7 +217,9 @@ export class OneCMatterPlatform implements DynamicPlatformPlugin {
           },
           rvcCleanMode: {
             currentMode: 1,
-            supportedModes: SUCTION_MODES,
+            supportedModes: toMatterCleanModes(
+              getSupportedCleanModes(this.config.enableMopModes === true),
+            ),
           },
           powerSource: {
             batPercentRemaining: null,
@@ -222,22 +233,26 @@ export class OneCMatterPlatform implements DynamicPlatformPlugin {
       if (this.config.enableRoomCleaning === true) {
         const rooms = this.validateRooms(this.config.rooms);
         if (rooms.length > 0) {
+          const mapName = typeof this.config.mapName === 'string' && this.config.mapName.trim()
+            ? this.config.mapName.trim()
+            : 'Main Floor';
           accessory.clusters!.serviceArea = {
+            supportedMaps: [{ mapId: 1, name: mapName }],
             supportedAreas: rooms.map(room => ({
               areaId: room.areaId,
-              mapId: null,
+              mapId: 1,
               areaInfo: {
                 locationInfo: {
                   locationName: room.name,
-                  floorNumber: null,
-                  areaType: null,
+                  floorNumber: room.floorNumber,
+                  areaType: room.areaType,
                 },
                 landmarkInfo: null,
               },
             })),
             selectedAreas: [],
           };
-          this.log.info(`Experimental room cleaning enabled with ${rooms.length} room(s).`);
+          this.log.info(`Experimental room cleaning enabled with ${rooms.length} room(s) on map "${mapName}".`);
         }
       }
 

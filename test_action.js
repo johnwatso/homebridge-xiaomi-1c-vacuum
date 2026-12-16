@@ -6,6 +6,13 @@ import {
   FAULT_LABELS,
   RESET_ACTIONS,
   SUCTION_MODES,
+  SUCTION_PIID,
+  SUCTION_SIID,
+  WATER_BOX_PIID,
+  WATER_BOX_SIID,
+  WATER_LEVEL_LABELS,
+  WATER_LEVEL_PIID,
+  WATER_LEVEL_SIID,
 } from './dist/miot-spec.js';
 
 const PROPERTY_SPECS = [
@@ -13,7 +20,9 @@ const PROPERTY_SPECS = [
   { key: 'status', siid: 3, piid: 2 },
   { key: 'battery', siid: 2, piid: 1 },
   { key: 'charging', siid: 2, piid: 2 },
-  { key: 'suction', siid: 18, piid: 6 },
+  { key: 'suction', siid: SUCTION_SIID, piid: SUCTION_PIID },
+  { key: 'waterBox', siid: WATER_BOX_SIID, piid: WATER_BOX_PIID },
+  { key: 'waterLevel', siid: WATER_LEVEL_SIID, piid: WATER_LEVEL_PIID },
   ...CONSUMABLES.flatMap(item => [
     { key: `${item.key}Time`, siid: item.siid, piid: item.timePiid },
     { key: `${item.key}Life`, siid: item.siid, piid: item.lifePiid },
@@ -63,6 +72,8 @@ function printHumanSummary(results) {
   const battery = getValue(results, 'battery');
   const charging = getValue(results, 'charging');
   const suction = getValue(results, 'suction');
+  const waterBox = getValue(results, 'waterBox');
+  const waterLevel = getValue(results, 'waterLevel');
 
   console.log('');
   console.log('Vacuum summary');
@@ -72,6 +83,8 @@ function printHumanSummary(results) {
   console.log(`Battery: ${battery ?? 'Unknown'}%`);
   console.log(`Charging: ${label(CHARGING_LABELS, charging, 'Unknown charging state')}`);
   console.log(`Suction: ${label(SUCTION_LABELS, suction, 'Unknown suction mode')}`);
+  console.log(`Water tank: ${waterBox === 1 ? 'Attached' : waterBox === 0 ? 'Not attached' : 'Unknown'}`);
+  console.log(`Water flow: ${label(WATER_LEVEL_LABELS, waterLevel, 'Unknown water flow')}`);
   console.log('');
   console.log('Consumables');
   console.log('-----------');

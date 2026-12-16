@@ -6,13 +6,21 @@ import {
   CLEAN_SIID,
   CLEAN_START_AIID,
   CONSUMABLES,
-  SUCTION_MODES,
+  CleanModeDefinition,
+  MOP_MODES,
+  SUCTION_PIID,
+  SUCTION_SIID,
+  WATER_BOX_PIID,
+  WATER_BOX_SIID,
+  WATER_LEVEL_PIID,
+  WATER_LEVEL_SIID,
   WORK_MODE_PIID,
   WORK_MODE_ROOM,
   buildOfflineMatterError,
   clampBatteryPercent,
   describeFault,
   describeStatus,
+  getSupportedCleanModes,
   mapBatteryToChargeLevel,
   mapFaultToMatterError,
 } from './miot-spec.js';
@@ -67,12 +75,16 @@ export class OneCVacuumAccessory {
   private readonly matterUpdateTimeoutMs: number;
   private readonly statusUpdateWatchdogMs: number;
   private readonly pollIntervalMs: number;
+  private readonly enableMopModes: boolean;
+  private readonly cleanModes: CleanModeDefinition[];
 
   constructor(
     private readonly platform: OneCMatterPlatform,
     private readonly accessory: MatterAccessory,
     private readonly client: XiaomiLocalClient,
   ) {
+    this.enableMopModes = this.platform.config.enableMopModes === true;
+    this.cleanModes = getSupportedCleanModes(this.enableMopModes);
     const matterUpdateTimeout = Number(this.platform.config.matterUpdateTimeout);
     const statusUpdateWatchdog = Number(this.platform.config.statusUpdateWatchdog);
     this.matterUpdateTimeoutMs = Number.isFinite(matterUpdateTimeout) && matterUpdateTimeout > 0
@@ -166,14 +178,17 @@ export class OneCVacuumAccessory {
       rvcCleanMode: {
         changeToMode: async (args: any) => {
           const nextMode = Number(args?.newMode);
-          const mode = SUCTION_MODES.find(item => item.mode === nextMode);
+          const mode = this.cleanModes.find(item => item.mode === nextMode);
           if (!mode) {
-            throw new Error(`Unsupported suction mode: ${args?.newMode}`);
+            throw new Error(`Unsupported clean mode: ${args?.newMode}`);
           }
 
-          this.platform.log.info(`Matter: Change suction mode to ${mode.label}`);
+          this.platform.log.info(`Matter: Change clean mode to ${mode.label}`);
           this.commandEpoch++;
-          await this.client.setProperty(18, 6, mode.mode); // Cleaning Mode / suction level
+          await this.client.setProperty(SUCTION_SIID, SUCTION_PIID, mode.suction); // Cleaning Mode / suction level
+          if (mode.waterLevel !== undefined) {
+            await this.client.setProperty(WATER_LEVEL_SIID, WATER_LEVEL_PIID, mode.waterLevel);
+          }
           this.selectedSuctionMode = mode.mode;
           this.selectedSuctionModeNeedsApply = true;
           this.lastSuctionAppliedMode = mode.mode;
@@ -239,11 +254,13 @@ export class OneCVacuumAccessory {
 
   private async startRoomClean(areaIds: number[]) {
     const repeats = Number(this.platform.config.roomCleanRepeats ?? 1);
-    const suction = this.selectedSuctionModeNeedsApply
-      ? this.selectedSuctionMode
-      : Number(this.platform.config.roomCleanSuction ?? this.selectedSuctionMode);
-    // mc1808 selects tuple: [roomId, repeats, suction, 3, 1]
-    const selects = areaIds.map(id => [Number(id), repeats, suction, 3, 1]);
+    const selectedMode = this.cleanModes.find(item => item.mode === this.selectedSuctionMode);
+    const suction = this.selectedSuctionModeNeedsApply && selectedMode
+      ? selectedMode.suction
+      : Number(this.platform.config.roomCleanSuction ?? selectedMode?.suction ?? 1);
+    const waterLevel = selectedMode?.waterLevel ?? 3;
+    // mc1808 selects tuple: [roomId, repeats, suction, waterLevel, 1]
+    const selects = areaIds.map(id => [Number(id), repeats, suction, waterLevel, 1]);
     const cleanInfo = JSON.stringify({ selects });
 
     this.platform.log.info(`Matter: Start room clean for area(s) ${areaIds.join(', ')} -> ${cleanInfo}`);
@@ -260,7 +277,7 @@ export class OneCVacuumAccessory {
   }
 
   private async applySelectedSuctionMode() {
-    const mode = SUCTION_MODES.find(item => item.mode === this.selectedSuctionMode)!;
+    const mode = this.cleanModes.find(item => item.mode === this.selectedSuctionMode)!;
     const recentlyApplied =
       this.lastSuctionAppliedMode === mode.mode &&
       Date.now() - this.lastSuctionAppliedAt < SUCTION_REAPPLY_SKIP_WINDOW_MS;
@@ -272,8 +289,11 @@ export class OneCVacuumAccessory {
       return;
     }
 
-    this.platform.log.info(`Matter: Apply ${mode.label} suction mode before cleaning`);
-    await this.client.setProperty(18, 6, mode.mode);
+    this.platform.log.info(`Matter: Apply ${mode.label} clean mode before cleaning`);
+    await this.client.setProperty(SUCTION_SIID, SUCTION_PIID, mode.suction);
+    if (mode.waterLevel !== undefined) {
+      await this.client.setProperty(WATER_LEVEL_SIID, WATER_LEVEL_PIID, mode.waterLevel);
+    }
     this.lastSuctionAppliedMode = mode.mode;
     this.lastSuctionAppliedAt = Date.now();
   }
@@ -368,7 +388,11 @@ export class OneCVacuumAccessory {
         { siid: 3, piid: 1 }, // Fault
         { siid: 3, piid: 2 }, // Status
         { siid: 2, piid: 1 }, // Battery Level
-        { siid: 18, piid: 6 }, // Cleaning Mode / suction level
+        { siid: SUCTION_SIID, piid: SUCTION_PIID }, // Cleaning Mode / suction level
+        ...(this.enableMopModes ? [
+          { siid: WATER_BOX_SIID, piid: WATER_BOX_PIID }, // Water tank attached
+          { siid: WATER_LEVEL_SIID, piid: WATER_LEVEL_PIID }, // Water flow level
+        ] : []),
         ...(shouldIncludeConsumables ? CONSUMABLES.flatMap(item => [
           { siid: item.siid, piid: item.timePiid },
           { siid: item.siid, piid: item.lifePiid },
@@ -390,7 +414,13 @@ export class OneCVacuumAccessory {
         this.lastNonZeroFault = undefined;
       }
       const battery = props.find((p: any) => p.siid === 2 && p.piid === 1)?.value;
-      const cleaningMode = props.find((p: any) => p.siid === 18 && p.piid === 6)?.value;
+      const cleaningMode = props.find((p: any) => p.siid === SUCTION_SIID && p.piid === SUCTION_PIID)?.value;
+      const waterBoxAttached = this.enableMopModes
+        ? props.find((p: any) => p.siid === WATER_BOX_SIID && p.piid === WATER_BOX_PIID)?.value
+        : undefined;
+      const waterLevel = this.enableMopModes
+        ? props.find((p: any) => p.siid === WATER_LEVEL_SIID && p.piid === WATER_LEVEL_PIID)?.value
+        : undefined;
       const consumables = CONSUMABLES.map(item => ({
         ...item,
         time: props.find((p: any) => p.siid === item.siid && p.piid === item.timePiid)?.value,
@@ -445,9 +475,19 @@ export class OneCVacuumAccessory {
 
       if (this.stopped || pollToken !== this.pollToken || epochAtStart !== this.commandEpoch) return;
 
-      if (cleaningMode !== undefined) {
-        const reportedMode = Number(cleaningMode);
-        const isSupportedMode = SUCTION_MODES.some(mode => mode.mode === reportedMode);
+      let reportedMode: number | undefined;
+      if (this.enableMopModes && (waterBoxAttached === 1 || status === 7 || status === 12) && waterLevel !== undefined) {
+        const mopMatch = MOP_MODES.find(mode => mode.waterLevel === Number(waterLevel));
+        if (mopMatch) {
+          reportedMode = mopMatch.mode;
+        }
+      }
+      if (reportedMode === undefined && cleaningMode !== undefined) {
+        reportedMode = Number(cleaningMode);
+      }
+
+      if (reportedMode !== undefined) {
+        const isSupportedMode = this.cleanModes.some(mode => mode.mode === reportedMode);
         if (isSupportedMode) {
           this.lastReportedSuctionMode = reportedMode;
           if (!this.selectedSuctionModeNeedsApply) {
@@ -457,7 +497,7 @@ export class OneCVacuumAccessory {
             }, forcePublish);
           }
         } else {
-          this.platform.log.warn(`Vacuum reported unsupported suction mode: ${cleaningMode}`);
+          this.platform.log.warn(`Vacuum reported unsupported clean mode: ${reportedMode}`);
         }
       }
 
