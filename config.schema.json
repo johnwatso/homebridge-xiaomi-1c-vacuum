@@ -35,7 +35,7 @@
         "default": 30,
         "minimum": 5,
         "maximum": 300,
-        "description": "How often to perform a full vacuum refresh. Core state changes made in Mi Home are also checked every 5 seconds; commands trigger an additional fast refresh."
+        "description": "Minimum polling interval (seconds). Core operating state refreshes up to every 5 seconds to reflect Mi Home changes; consumables refresh on startup, after cleaning runs, and periodically."
       },
       "connectAttempts": {
         "title": "Connection Attempts",

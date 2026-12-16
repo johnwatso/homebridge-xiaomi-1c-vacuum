@@ -4,6 +4,18 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0] - 2026-12-16
+
+### Added
+- **Context-Aware Offline Error Reporting:** Reports Matter `Error` state with `operationalError` details if the vacuum goes offline for 60+ seconds while away from its dock (preserving any recent fault code or returning-to-dock state) or 5+ minutes while docked, clearing automatically on recovery.
+- **Native Matter Fault & Battery Levels:** Maps vacuum faults (including `Error` status with `fault === 0`) to Matter `RvcOperationalState.operationalError` codes and reports `PowerSource.batChargeLevel` (`Ok`, `Warning`, `Critical`).
+- **Automated npm Publishing:** Added `.github/workflows/publish.yml` using npm OIDC Trusted Publishing with provenance.
+- **Safer Local CLI Auth:** `check:local` now supports passing the token via `XIAOMI_TOKEN`.
+
+### Changed
+- **Zero-Dependency Native miIO Client:** Replaced unmaintained `miio` with a native Node `dgram`/`crypto` client (removing 125 transitive packages), retrying handshakes up to `connectAttempts`, cancelling background retries immediately on timeout, and skipping redundant `miIO.info` round-trips on reconnect.
+- **Reduced Local Traffic & Cleaner Polling:** Removed the unused `charging` read from polls, switched to a single coordinated `setTimeout` polling loop with `shutdown` cleanup, moved consumable reads to startup/post-clean/30m, deduplicated rapid suction writes, prevented in-flight polls from overwriting optimistic command state, capped startup firmware lookup to 3s, smoothed single-poll failure backoff, and validated configured room IDs/names.
+
 ## [1.2.0] - 2026-11-27
 
 - Added an optional Return to Dock switch for Apple Home scenes and automations.

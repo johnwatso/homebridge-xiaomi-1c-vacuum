@@ -2,10 +2,22 @@ import { API, DynamicPlatformPlugin, Logger, MatterAccessory, PlatformAccessory,
 import { isIP } from 'node:net';
 import { OneCVacuumAccessory } from './accessory.js';
 import { XiaomiLocalClient } from './mi-local.js';
+import { SUCTION_MODES } from './miot-spec.js';
+
+const STARTUP_INFO_TIMEOUT_MS = 3000;
+const STARTUP_INFO_RETRIES = 2;
+const DEFAULT_MATTER_UPDATE_TIMEOUT_MS = 10000;
+
+interface ValidatedRoom {
+  areaId: number;
+  name: string;
+}
 
 export class OneCMatterPlatform implements DynamicPlatformPlugin {
   public readonly accessories: PlatformAccessory[] = [];
   private cachedDockSwitch?: MatterAccessory;
+  private vacuum?: OneCVacuumAccessory;
+  private dockResetTimer?: NodeJS.Timeout;
   public client?: XiaomiLocalClient;
 
   constructor(
@@ -17,6 +29,16 @@ export class OneCMatterPlatform implements DynamicPlatformPlugin {
       this.log.debug('Executed didFinishLaunching callback');
       await this.discoverDevices();
     });
+
+    this.api.on('shutdown', () => {
+      this.log.debug('Shutting down OneCMatter platform');
+      if (this.dockResetTimer) {
+        clearTimeout(this.dockResetTimer);
+        this.dockResetTimer = undefined;
+      }
+      this.vacuum?.stop();
+      this.client?.close();
+    });
   }
 
   configureAccessory(accessory: PlatformAccessory) {
@@ -27,6 +49,70 @@ export class OneCMatterPlatform implements DynamicPlatformPlugin {
   configureMatterAccessory(accessory: MatterAccessory) {
     if (accessory.context?.returnToDockSwitch === true) {
       this.cachedDockSwitch = accessory;
+    }
+  }
+
+  private validateRooms(rawRooms: unknown): ValidatedRoom[] {
+    if (!Array.isArray(rawRooms)) {
+      return [];
+    }
+
+    const seenIds = new Set<number>();
+    const valid: ValidatedRoom[] = [];
+
+    for (const room of rawRooms) {
+      if (!room || typeof room !== 'object') {
+        this.log.warn('Ignoring invalid room entry in configuration.');
+        continue;
+      }
+
+      const rawId = Number((room as { id?: unknown }).id);
+      const rawName = typeof (room as { name?: unknown }).name === 'string'
+        ? (room as { name: string }).name.trim()
+        : '';
+
+      if (!Number.isInteger(rawId) || rawId < 0) {
+        this.log.warn(`Ignoring room "${rawName || 'unnamed'}" with invalid ID: ${(room as { id?: unknown }).id}`);
+        continue;
+      }
+
+      if (!rawName) {
+        this.log.warn(`Ignoring room ID ${rawId} with blank name.`);
+        continue;
+      }
+
+      if (seenIds.has(rawId)) {
+        this.log.warn(`Ignoring duplicate room ID ${rawId} ("${rawName}").`);
+        continue;
+      }
+
+      seenIds.add(rawId);
+      valid.push({ areaId: rawId, name: rawName });
+    }
+
+    return valid;
+  }
+
+  private async updateStateWithTimeout(
+    uuid: string,
+    cluster: string,
+    payload: Record<string, unknown>,
+    timeoutMs: number,
+  ) {
+    const matter = this.api.matter!;
+    let timeout: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([
+        matter.updateAccessoryState(uuid, cluster, payload),
+        new Promise<never>((_, reject) => {
+          timeout = setTimeout(
+            () => reject(new Error(`Matter state update for ${cluster} timed out after ${timeoutMs}ms`)),
+            timeoutMs,
+          );
+        }),
+      ]);
+    } finally {
+      if (timeout) clearTimeout(timeout);
     }
   }
 
@@ -57,7 +143,11 @@ export class OneCMatterPlatform implements DynamicPlatformPlugin {
     this.client = new XiaomiLocalClient(this.log, this.config);
 
     const uuid = this.api.hap.uuid.generate(String(this.config.deviceId));
-    
+    const matterUpdateTimeout = Number(this.config.matterUpdateTimeout);
+    const matterUpdateTimeoutMs = Number.isFinite(matterUpdateTimeout) && matterUpdateTimeout > 0
+      ? matterUpdateTimeout
+      : DEFAULT_MATTER_UPDATE_TIMEOUT_MS;
+
     // Check if we should use Matter
     if (this.api.isMatterEnabled()) {
       this.log.info('Matter is enabled. Registering as Matter accessory.');
@@ -71,7 +161,10 @@ export class OneCMatterPlatform implements DynamicPlatformPlugin {
 
       let firmwareRevision = '1.0.0';
       try {
-        const info = await this.client.getDeviceInfo();
+        const info = await this.client.getDeviceInfo({
+          timeoutMs: STARTUP_INFO_TIMEOUT_MS,
+          retries: STARTUP_INFO_RETRIES,
+        });
         if (info && info.fw_ver) {
           firmwareRevision = info.fw_ver;
           this.log.info(`Discovered vacuum firmware version: ${firmwareRevision}`);
@@ -82,8 +175,8 @@ export class OneCMatterPlatform implements DynamicPlatformPlugin {
 
       const matter = this.api.matter!;
       const displayName = this.config.name || 'Xiaomi 1C Vacuum';
-      
-      const accessory: any = {
+
+      const accessory: MatterAccessory = {
         UUID: uuid,
         displayName,
         deviceType: matter.deviceTypes.RoboticVacuumCleaner,
@@ -95,6 +188,7 @@ export class OneCMatterPlatform implements DynamicPlatformPlugin {
         clusters: {
           rvcOperationalState: {
             operationalState: 0, // Stopped
+            operationalError: { errorStateId: 0 },
             operationalStateList: [
               { operationalStateId: 0 }, // Stopped
               { operationalStateId: 1 }, // Running
@@ -114,51 +208,56 @@ export class OneCMatterPlatform implements DynamicPlatformPlugin {
           },
           rvcCleanMode: {
             currentMode: 1,
-            supportedModes: [
-              { label: 'Quiet', mode: 0, modeTags: [{ value: 2 }, { value: 16385 }] },
-              { label: 'Default', mode: 1, modeTags: [{ value: 0 }, { value: 16385 }] },
-              { label: 'Medium', mode: 2, modeTags: [{ value: 16384 }, { value: 16385 }] },
-              { label: 'Strong', mode: 3, modeTags: [{ value: 7 }, { value: 16385 }] },
-            ],
+            supportedModes: SUCTION_MODES,
           },
           powerSource: {
-            batPercentRemaining: 200,
+            batPercentRemaining: null,
+            batChargeLevel: 0,
             batChargeState: 0,
           },
         },
       };
 
       // Experimental, opt-in: expose configured rooms as Matter service areas.
-      const rooms = Array.isArray(this.config.rooms) ? this.config.rooms : [];
-      if (this.config.enableRoomCleaning === true && rooms.length > 0) {
-        accessory.clusters.serviceArea = {
-          supportedAreas: rooms.map((room: any) => ({
-            areaId: Number(room.id),
-            mapId: null,
-            areaInfo: {
-              locationInfo: {
-                locationName: String(room.name),
-                floorNumber: null,
-                areaType: null,
+      if (this.config.enableRoomCleaning === true) {
+        const rooms = this.validateRooms(this.config.rooms);
+        if (rooms.length > 0) {
+          accessory.clusters!.serviceArea = {
+            supportedAreas: rooms.map(room => ({
+              areaId: room.areaId,
+              mapId: null,
+              areaInfo: {
+                locationInfo: {
+                  locationName: room.name,
+                  floorNumber: null,
+                  areaType: null,
+                },
+                landmarkInfo: null,
               },
-              landmarkInfo: null,
-            },
-          })),
-          selectedAreas: [],
-        };
-        this.log.info(`Experimental room cleaning enabled with ${rooms.length} room(s).`);
+            })),
+            selectedAreas: [],
+          };
+          this.log.info(`Experimental room cleaning enabled with ${rooms.length} room(s).`);
+        }
       }
 
       const vacuum = new OneCVacuumAccessory(this, accessory, this.client);
+      this.vacuum = vacuum;
       await matter.registerPlatformAccessories('homebridge-1c-matter', 'OneCMatter', [accessory]);
 
       if (this.config.enableReturnToDockSwitch === true) {
         const dockUuid = this.api.hap.uuid.generate(`${uuid}:return-to-dock`);
-        const reset = () => matter.updateAccessoryState(dockUuid, 'onOff', { onOff: false });
+        const reset = () => this.updateStateWithTimeout(dockUuid, 'onOff', { onOff: false }, matterUpdateTimeoutMs);
         const on = async () => {
           await vacuum.returnToDock();
+          if (this.dockResetTimer) {
+            clearTimeout(this.dockResetTimer);
+          }
           // Homebridge commits On after the command handler returns.
-          setTimeout(() => reset().catch(error => this.log.error('Could not reset dock switch:', error)), 500);
+          this.dockResetTimer = setTimeout(() => {
+            this.dockResetTimer = undefined;
+            reset().catch(error => this.log.error('Could not reset dock switch:', error));
+          }, 500);
         };
         const dockSwitch: MatterAccessory = {
           UUID: dockUuid,

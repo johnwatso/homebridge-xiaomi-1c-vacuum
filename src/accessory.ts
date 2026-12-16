@@ -1,53 +1,22 @@
+import type { MatterAccessory } from 'homebridge';
 import { OneCMatterPlatform } from './platform.js';
 import { XiaomiLocalClient } from './mi-local.js';
+import {
+  CLEAN_INFO_PIID,
+  CLEAN_SIID,
+  CLEAN_START_AIID,
+  CONSUMABLES,
+  SUCTION_MODES,
+  WORK_MODE_PIID,
+  WORK_MODE_ROOM,
+  buildOfflineMatterError,
+  clampBatteryPercent,
+  describeFault,
+  describeStatus,
+  mapBatteryToChargeLevel,
+  mapFaultToMatterError,
+} from './miot-spec.js';
 
-const SUCTION_MODES = [
-  { label: 'Quiet', mode: 0, modeTags: [{ value: 2 }, { value: 16385 }] },
-  { label: 'Default', mode: 1, modeTags: [{ value: 0 }, { value: 16385 }] },
-  { label: 'Medium', mode: 2, modeTags: [{ value: 16384 }, { value: 16385 }] },
-  { label: 'Strong', mode: 3, modeTags: [{ value: 7 }, { value: 16385 }] },
-];
-
-const DEVICE_STATUS_LABELS: Record<number, string> = {
-  1: 'Cleaning',
-  2: 'Idle',
-  3: 'Paused',
-  4: 'Error',
-  5: 'Returning to dock',
-  6: 'Charging',
-  7: 'Mopping',
-  12: 'Sweeping and mopping',
-  13: 'Charging complete',
-  14: 'Upgrading',
-};
-
-const FAULT_LABELS: Record<number, string> = {
-  0: 'No fault',
-  1: 'Left wheel error',
-  2: 'Right wheel error',
-  3: 'Cliff sensor error',
-  4: 'Low battery',
-  5: 'Main brush blocked',
-  6: 'Side brush error',
-  7: 'Fan error',
-  8: 'Dust compartment or water tank issue',
-  9: 'Charging error',
-  10: 'Water shortage',
-  11: 'Vacuum is lifted or off the ground',
-  12: 'Stuck or trapped',
-  13: 'Restricted area or virtual wall detected',
-  14: 'Dust compartment missing',
-  15: 'Water tank missing',
-};
-
-// Segment ("room") cleaning, exposed via the Matter ServiceArea cluster.
-// dreame.vacuum.mc1808: action siid 18 / aiid 1 (start-clean), with work-mode
-// piid 1 = 18 (room mode) and clean-info piid 21 = {"selects":[[id,repeats,suction,3,1]]}.
-const CLEAN_SIID = 18;
-const CLEAN_START_AIID = 1;
-const WORK_MODE_PIID = 1;
-const CLEAN_INFO_PIID = 21;
-const WORK_MODE_ROOM = 18;
 const DEFAULT_MATTER_UPDATE_TIMEOUT_MS = 10000;
 const DEFAULT_STATUS_UPDATE_WATCHDOG_MS = 90000;
 const DEFAULT_POLL_INTERVAL_SECONDS = 30;
@@ -55,45 +24,55 @@ const IDENTIFY_DEDUP_WINDOW_MS = 2000;
 // Mi Home changes are not pushed over the local miIO transport. Keep the
 // Matter view fresh enough that Siri does not act on an old docked state.
 const EXTERNAL_STATE_POLL_INTERVAL_MS = 5000;
+const CONSUMABLES_POLL_INTERVAL_MS = 30 * 60 * 1000;
+const SUCTION_REAPPLY_SKIP_WINDOW_MS = 5000;
+const POST_COMMAND_REFRESH_DELAY_MS = 1500;
+const OFF_DOCK_OFFLINE_ERROR_MS = 60 * 1000;
+const DOCKED_OFFLINE_ERROR_MS = 5 * 60 * 1000;
 
-const CONSUMABLES = [
-  { key: 'mainBrush', label: 'Main brush', siid: 26, timePiid: 1, lifePiid: 2 },
-  { key: 'filter', label: 'Filter', siid: 27, timePiid: 2, lifePiid: 1 },
-  { key: 'sideBrush', label: 'Side brush', siid: 28, timePiid: 1, lifePiid: 2 },
-];
-
-function describeStatus(status: number | undefined) {
-  return status === undefined ? 'Unknown' : DEVICE_STATUS_LABELS[status] || `Unknown status ${status}`;
-}
-
-function describeFault(fault: number | undefined) {
-  return fault === undefined ? 'Unknown fault' : FAULT_LABELS[fault] || `Unknown fault ${fault}`;
+export interface UpdateStatusOptions {
+  bypassBackoff?: boolean;
+  forcePublish?: boolean;
+  includeConsumables?: boolean;
 }
 
 export class OneCVacuumAccessory {
   private isUpdating = false;
   private updateStartedAt = 0;
-  private updateToken = 0;
+  private pollToken = 0;
+  private commandEpoch = 0;
   private consecutiveFailures = 0;
   private outageStartedAt = 0;
+  private outageWarned = false;
   private nextAllowedUpdate = 0;
   private readonly lastClusterState = new Map<string, string>();
   private lastConsumableSummary = '';
+  private lastConsumablesPollAt = 0;
+  private pendingConsumablesRefresh = false;
+  private wasCleaning = false;
+  private lastKnownStatus?: number;
+  private lastNonZeroFault?: number;
+  private reportedOfflineError = false;
   private lastIdentifyAt = Number.NEGATIVE_INFINITY;
   private selectedSuctionMode = 1;
   // Keep an explicit Matter selection authoritative until a clean starts.
   // The vacuum can report its previous mode while it is still idle.
   private selectedSuctionModeNeedsApply = false;
+  private lastSuctionAppliedMode?: number;
+  private lastSuctionAppliedAt = Number.NEGATIVE_INFINITY;
+  private lastReportedSuctionMode?: number;
+  private pollTimer?: NodeJS.Timeout;
+  private pendingTimerKind?: 'poll' | 'command';
+  private stopped = false;
   private readonly matterUpdateTimeoutMs: number;
   private readonly statusUpdateWatchdogMs: number;
   private readonly pollIntervalMs: number;
 
   constructor(
     private readonly platform: OneCMatterPlatform,
-    private readonly accessory: any, // MatterAccessory
+    private readonly accessory: MatterAccessory,
     private readonly client: XiaomiLocalClient,
   ) {
-    const matter = this.platform.api.matter!;
     const matterUpdateTimeout = Number(this.platform.config.matterUpdateTimeout);
     const statusUpdateWatchdog = Number(this.platform.config.statusUpdateWatchdog);
     this.matterUpdateTimeoutMs = Number.isFinite(matterUpdateTimeout) && matterUpdateTimeout > 0
@@ -134,14 +113,18 @@ export class OneCVacuumAccessory {
       rvcOperationalState: {
         pause: async () => {
           this.platform.log.info('Matter: Pause command');
+          this.commandEpoch++;
           await this.client.doAction(3, 2); // Stop Sweep
+          this.reportedOfflineError = false;
           await this.setOptimisticRunState(2, 1);
           this.scheduleStatusUpdate();
         },
         resume: async () => {
           this.platform.log.info('Matter: Resume command');
+          this.commandEpoch++;
           await this.applySelectedSuctionMode();
           await this.client.doAction(3, 1); // Start Sweep
+          this.reportedOfflineError = false;
           this.selectedSuctionModeNeedsApply = false;
           await this.setOptimisticRunState(1, 1);
           this.scheduleStatusUpdate();
@@ -150,8 +133,15 @@ export class OneCVacuumAccessory {
       },
       rvcRunMode: {
         changeToMode: async (args: any) => {
-          this.platform.log.info('Matter: Change to mode', args.newMode);
-          if (args.newMode === 1) {
+          const nextMode = Number(args?.newMode);
+          if (nextMode !== 0 && nextMode !== 1) {
+            throw new Error(`Unsupported run mode: ${args?.newMode}`);
+          }
+
+          this.platform.log.info('Matter: Change to mode', nextMode);
+          this.commandEpoch++;
+          const matter = this.platform.api.matter!;
+          if (nextMode === 1) {
             const areaIds = await this.getSelectedRooms();
             if (areaIds.length) {
               await this.startRoomClean(areaIds);
@@ -160,47 +150,80 @@ export class OneCVacuumAccessory {
               await this.client.doAction(3, 1);
             }
             this.selectedSuctionModeNeedsApply = false;
-            await this.setOptimisticRunState(1, 1);
+            this.reportedOfflineError = false;
+            await this.updateClusterState(matter.clusterNames.RvcOperationalState, { operationalState: 1 }, true);
+            // Homebridge's RvcRunMode behavior commits and caches currentMode when this handler returns.
+            this.recordClusterState(matter.clusterNames.RvcRunMode, { currentMode: 1 });
           } else {
             await this.client.doAction(3, 2); // Stop Sweep
-            await this.setOptimisticRunState(0, 0);
+            this.reportedOfflineError = false;
+            await this.updateClusterState(matter.clusterNames.RvcOperationalState, { operationalState: 0 }, true);
+            this.recordClusterState(matter.clusterNames.RvcRunMode, { currentMode: 0 });
           }
           this.scheduleStatusUpdate();
         },
       },
       rvcCleanMode: {
         changeToMode: async (args: any) => {
-          const nextMode = Number(args.newMode);
-          if (!SUCTION_MODES.some(mode => mode.mode === nextMode)) {
-            throw new Error(`Unsupported suction mode: ${args.newMode}`);
+          const nextMode = Number(args?.newMode);
+          const mode = SUCTION_MODES.find(item => item.mode === nextMode);
+          if (!mode) {
+            throw new Error(`Unsupported suction mode: ${args?.newMode}`);
           }
 
-          this.platform.log.info(`Matter: Change suction mode to ${SUCTION_MODES[nextMode].label}`);
-          await this.client.setProperty(18, 6, nextMode); // Cleaning Mode / suction level
-          this.selectedSuctionMode = nextMode;
+          this.platform.log.info(`Matter: Change suction mode to ${mode.label}`);
+          this.commandEpoch++;
+          await this.client.setProperty(18, 6, mode.mode); // Cleaning Mode / suction level
+          this.selectedSuctionMode = mode.mode;
           this.selectedSuctionModeNeedsApply = true;
+          this.lastSuctionAppliedMode = mode.mode;
+          this.lastSuctionAppliedAt = Date.now();
           const matter = this.platform.api.matter!;
-          await this.updateClusterState(matter.clusterNames.RvcCleanMode, { currentMode: nextMode }, true);
-          this.scheduleStatusUpdate(500);
+          // Homebridge's RvcCleanMode behavior commits and caches currentMode when this handler returns.
+          this.recordClusterState(matter.clusterNames.RvcCleanMode, { currentMode: mode.mode });
+          this.scheduleStatusUpdate();
         },
       },
     };
 
-    // Polling
-    setInterval(() => this.updateStatus(), this.pollIntervalMs);
-    setInterval(() => this.updateStatus(false, false), EXTERNAL_STATE_POLL_INTERVAL_MS);
-    setTimeout(() => this.updateStatus(), 1000); // Initial update after Matter registration settles
+    // Single coordinated polling loop: initial update after Matter registration settles.
+    this.scheduleNextPoll(1000);
   }
 
-  private scheduleStatusUpdate(delay = 500) {
-    setTimeout(() => this.updateStatus(true), delay);
+  stop() {
+    this.stopped = true;
+    this.commandEpoch++;
+    if (this.pollTimer) {
+      clearTimeout(this.pollTimer);
+      this.pollTimer = undefined;
+      this.pendingTimerKind = undefined;
+    }
+  }
+
+  private scheduleNextPoll(delay: number, options?: UpdateStatusOptions, kind: 'poll' | 'command' = 'poll') {
+    if (this.stopped) return;
+    if (this.pollTimer) {
+      clearTimeout(this.pollTimer);
+    }
+    this.pendingTimerKind = kind;
+    this.pollTimer = setTimeout(() => {
+      this.pollTimer = undefined;
+      this.pendingTimerKind = undefined;
+      void this.updateStatus(options);
+    }, Math.max(0, delay));
+  }
+
+  private scheduleStatusUpdate(delay = POST_COMMAND_REFRESH_DELAY_MS) {
+    this.scheduleNextPoll(delay, { bypassBackoff: true, forcePublish: false }, 'command');
   }
 
   async returnToDock() {
     this.platform.log.info('Matter: Go Home command');
+    this.commandEpoch++;
     await this.client.doAction(2, 1);
-    this.scheduleStatusUpdate();
+    this.reportedOfflineError = false;
     await this.setOptimisticRunState(64, 0);
+    this.scheduleStatusUpdate();
   }
 
   private async getSelectedRooms(): Promise<number[]> {
@@ -216,7 +239,9 @@ export class OneCVacuumAccessory {
 
   private async startRoomClean(areaIds: number[]) {
     const repeats = Number(this.platform.config.roomCleanRepeats ?? 1);
-    const suction = Number(this.platform.config.roomCleanSuction ?? 2);
+    const suction = this.selectedSuctionModeNeedsApply
+      ? this.selectedSuctionMode
+      : Number(this.platform.config.roomCleanSuction ?? this.selectedSuctionMode);
     // mc1808 selects tuple: [roomId, repeats, suction, 3, 1]
     const selects = areaIds.map(id => [Number(id), repeats, suction, 3, 1]);
     const cleanInfo = JSON.stringify({ selects });
@@ -236,8 +261,26 @@ export class OneCVacuumAccessory {
 
   private async applySelectedSuctionMode() {
     const mode = SUCTION_MODES.find(item => item.mode === this.selectedSuctionMode)!;
+    const recentlyApplied =
+      this.lastSuctionAppliedMode === mode.mode &&
+      Date.now() - this.lastSuctionAppliedAt < SUCTION_REAPPLY_SKIP_WINDOW_MS;
+    const alreadyConfirmed =
+      !this.selectedSuctionModeNeedsApply &&
+      this.lastReportedSuctionMode === mode.mode;
+
+    if (recentlyApplied || alreadyConfirmed) {
+      return;
+    }
+
     this.platform.log.info(`Matter: Apply ${mode.label} suction mode before cleaning`);
     await this.client.setProperty(18, 6, mode.mode);
+    this.lastSuctionAppliedMode = mode.mode;
+    this.lastSuctionAppliedAt = Date.now();
+  }
+
+  private recordClusterState(clusterName: string, payload: Record<string, any>) {
+    const cacheKey = `${this.accessory.UUID}:${clusterName}`;
+    this.lastClusterState.set(cacheKey, JSON.stringify(payload));
   }
 
   private async updateClusterState(clusterName: string, payload: Record<string, any>, force = false) {
@@ -275,7 +318,22 @@ export class OneCVacuumAccessory {
     }
   }
 
-  async updateStatus(force = false, includeConsumables = true) {
+  async updateStatus(
+    forceOrOptions: boolean | UpdateStatusOptions = false,
+    includeConsumablesArg?: boolean,
+  ) {
+    if (this.stopped) return;
+
+    const bypassBackoff = typeof forceOrOptions === 'boolean'
+      ? forceOrOptions
+      : (forceOrOptions.bypassBackoff ?? false);
+    const forcePublish = typeof forceOrOptions === 'boolean'
+      ? forceOrOptions
+      : (forceOrOptions.forcePublish ?? false);
+    const explicitConsumables = typeof forceOrOptions === 'boolean'
+      ? includeConsumablesArg
+      : (forceOrOptions.includeConsumables ?? includeConsumablesArg);
+
     const now = Date.now();
     if (this.isUpdating) {
       const updateAge = now - this.updateStartedAt;
@@ -287,36 +345,51 @@ export class OneCVacuumAccessory {
         return;
       }
     }
-    if (!force && now < this.nextAllowedUpdate) {
+    if (!bypassBackoff && now < this.nextAllowedUpdate) {
       this.platform.log.debug('Skipping status update during temporary backoff');
       return;
     }
 
+    const shouldIncludeConsumables = explicitConsumables !== undefined
+      ? explicitConsumables
+      : (
+          this.lastConsumablesPollAt === 0 ||
+          this.pendingConsumablesRefresh ||
+          now - this.lastConsumablesPollAt >= Math.max(this.pollIntervalMs, CONSUMABLES_POLL_INTERVAL_MS)
+        );
+
     this.isUpdating = true;
     this.updateStartedAt = now;
-    const token = ++this.updateToken;
+    const pollToken = ++this.pollToken;
+    const epochAtStart = this.commandEpoch;
+    let vacuumReadSucceeded = false;
     try {
       const props = await this.client.getProperties([
         { siid: 3, piid: 1 }, // Fault
         { siid: 3, piid: 2 }, // Status
         { siid: 2, piid: 1 }, // Battery Level
-        { siid: 2, piid: 2 }, // Charging State
         { siid: 18, piid: 6 }, // Cleaning Mode / suction level
-        ...(includeConsumables ? CONSUMABLES.flatMap(item => [
+        ...(shouldIncludeConsumables ? CONSUMABLES.flatMap(item => [
           { siid: item.siid, piid: item.timePiid },
           { siid: item.siid, piid: item.lifePiid },
         ]) : []),
       ]);
 
-      if (token !== this.updateToken) return;
+      if (this.stopped || pollToken !== this.pollToken || epochAtStart !== this.commandEpoch) return;
 
       const fault = props.find((p: any) => p.siid === 3 && p.piid === 1)?.value;
       const status = props.find((p: any) => p.siid === 3 && p.piid === 2)?.value;
       if (typeof status !== 'number' || !Number.isFinite(status)) {
         throw new Error('Vacuum poll returned no valid operating status');
       }
+      vacuumReadSucceeded = true;
+      this.lastKnownStatus = status;
+      if (fault !== undefined && fault !== 0) {
+        this.lastNonZeroFault = fault;
+      } else if (status === 6 || status === 13 || [1, 7, 12].includes(status)) {
+        this.lastNonZeroFault = undefined;
+      }
       const battery = props.find((p: any) => p.siid === 2 && p.piid === 1)?.value;
-      const charging = props.find((p: any) => p.siid === 2 && p.piid === 2)?.value;
       const cleaningMode = props.find((p: any) => p.siid === 18 && p.piid === 6)?.value;
       const consumables = CONSUMABLES.map(item => ({
         ...item,
@@ -328,8 +401,10 @@ export class OneCVacuumAccessory {
       if (fault !== undefined && fault !== 0) {
         this.platform.log.warn(`Vacuum fault ${fault}: ${describeFault(fault)}`);
       }
-      if (includeConsumables) {
+      if (shouldIncludeConsumables) {
         this.logConsumables(consumables);
+        this.lastConsumablesPollAt = Date.now();
+        this.pendingConsumablesRefresh = false;
       }
 
       // Map Dreame 1C status to Matter RVC Operational State.
@@ -349,71 +424,123 @@ export class OneCVacuumAccessory {
       else if (status === 13) opState = 66;
       else if (status === 6) opState = 65;
 
+      const isActiveCleaning = [1, 7, 12].includes(status);
+      if (this.wasCleaning && !isActiveCleaning && status !== 3) {
+        this.pendingConsumablesRefresh = true;
+      }
+      this.wasCleaning = isActiveCleaning || status === 3;
+
       const matter = this.platform.api.matter!;
       await this.updateClusterState(matter.clusterNames.RvcOperationalState, {
         operationalState: opState,
-      }, force);
+        operationalError: mapFaultToMatterError(fault, status),
+      }, forcePublish);
+
+      if (this.stopped || pollToken !== this.pollToken || epochAtStart !== this.commandEpoch) return;
 
       // Map to RvcRunMode
       await this.updateClusterState(matter.clusterNames.RvcRunMode, {
-        currentMode: [1, 3, 7, 12].includes(status) ? 1 : 0,
-      }, force);
+        currentMode: (isActiveCleaning || status === 3) ? 1 : 0,
+      }, forcePublish);
+
+      if (this.stopped || pollToken !== this.pollToken || epochAtStart !== this.commandEpoch) return;
 
       if (cleaningMode !== undefined) {
         const reportedMode = Number(cleaningMode);
         const isSupportedMode = SUCTION_MODES.some(mode => mode.mode === reportedMode);
-        if (isSupportedMode && !this.selectedSuctionModeNeedsApply) {
-          this.selectedSuctionMode = reportedMode;
-          await this.updateClusterState(matter.clusterNames.RvcCleanMode, {
-            currentMode: reportedMode,
-          }, force);
-        } else if (!isSupportedMode) {
+        if (isSupportedMode) {
+          this.lastReportedSuctionMode = reportedMode;
+          if (!this.selectedSuctionModeNeedsApply) {
+            this.selectedSuctionMode = reportedMode;
+            await this.updateClusterState(matter.clusterNames.RvcCleanMode, {
+              currentMode: reportedMode,
+            }, forcePublish);
+          }
+        } else {
           this.platform.log.warn(`Vacuum reported unsupported suction mode: ${cleaningMode}`);
         }
       }
 
+      if (this.stopped || pollToken !== this.pollToken || epochAtStart !== this.commandEpoch) return;
+
       // Battery (PowerSource cluster)
-      if (battery !== undefined) {
-        // Matter batPercentRemaining is 0-200 (0.5% steps)
-        let chargeState = 0; // Unknown
+      if (typeof battery === 'number' && Number.isFinite(battery)) {
+        const clampedBattery = clampBatteryPercent(battery);
         // As above, trust the operational status rather than the charging
         // property: Mi Home remote control can leave the latter stale after
         // the vacuum is physically moved away from its dock.
+        let chargeState = 3; // IsNotCharging
         if (status === 13) {
           chargeState = 2; // IsAtFullCharge
         } else if (status === 6) {
           chargeState = 1; // IsCharging
-        } else {
-          chargeState = 3; // IsNotCharging
         }
 
+        // Matter batPercentRemaining is 0-200 (0.5% steps)
         await this.updateClusterState(matter.clusterNames.PowerSource, {
-          batPercentRemaining: battery * 2,
+          batPercentRemaining: clampedBattery * 2,
+          batChargeLevel: mapBatteryToChargeLevel(clampedBattery),
           batChargeState: chargeState,
-        }, force);
+        }, forcePublish);
       }
 
-      if (token !== this.updateToken) return;
-      if (this.consecutiveFailures > 0) {
+      if (this.stopped || pollToken !== this.pollToken || epochAtStart !== this.commandEpoch) return;
+      if (this.outageWarned || this.consecutiveFailures >= 2) {
         const seconds = Math.round((Date.now() - this.outageStartedAt) / 1000);
         this.platform.log.info(`Vacuum status refresh recovered after ${seconds}s (${this.consecutiveFailures} failed polls)`);
       }
       this.consecutiveFailures = 0;
+      this.outageWarned = false;
+      this.reportedOfflineError = false;
       this.nextAllowedUpdate = 0;
     } catch (e: any) {
-      if (token !== this.updateToken) return;
+      if (this.stopped || pollToken !== this.pollToken || epochAtStart !== this.commandEpoch) return;
       if (this.consecutiveFailures === 0) this.outageStartedAt = now;
       this.consecutiveFailures++;
       const baseInterval = Math.min(this.pollIntervalMs, EXTERNAL_STATE_POLL_INTERVAL_MS);
-      const backoff = Math.min(baseInterval * 2 ** this.consecutiveFailures, 5 * 60 * 1000);
+      const backoff = Math.min(baseInterval * 2 ** (this.consecutiveFailures - 1), 5 * 60 * 1000);
       this.nextAllowedUpdate = Date.now() + backoff;
       const message = `Vacuum status refresh failed: ${e.message}. Next poll in ${backoff / 1000}s`;
-      if (this.consecutiveFailures === 1) this.platform.log.warn(message);
-      else this.platform.log.debug(message);
+      if (this.consecutiveFailures === 2) {
+        this.outageWarned = true;
+        this.platform.log.warn(message);
+      } else {
+        this.platform.log.debug(message);
+      }
+
+      if (!vacuumReadSucceeded && !this.reportedOfflineError) {
+        const outageDurationMs = Date.now() - this.outageStartedAt;
+        const isOffDock = this.lastKnownStatus !== undefined && this.lastKnownStatus !== 6 && this.lastKnownStatus !== 13;
+        const offlineThresholdMs = isOffDock ? OFF_DOCK_OFFLINE_ERROR_MS : DOCKED_OFFLINE_ERROR_MS;
+        if (outageDurationMs >= offlineThresholdMs) {
+          const offlineError = buildOfflineMatterError(this.lastKnownStatus, this.lastNonZeroFault);
+          this.platform.log.warn(
+            `Vacuum has been offline for ${Math.round(outageDurationMs / 1000)}s; reporting Error state to Matter (${offlineError.errorStateDetails})`,
+          );
+          try {
+            const matter = this.platform.api.matter!;
+            await this.updateClusterState(matter.clusterNames.RvcOperationalState, {
+              operationalState: 3,
+              operationalError: offlineError,
+            });
+            await this.updateClusterState(matter.clusterNames.RvcRunMode, { currentMode: 0 });
+            this.reportedOfflineError = true;
+          } catch (matterErr: any) {
+            this.platform.log.debug('Could not publish offline error state to Matter:', matterErr.message);
+          }
+        }
+      }
     } finally {
-      if (token === this.updateToken) {
+      if (pollToken === this.pollToken) {
         this.isUpdating = false;
         this.updateStartedAt = 0;
+      }
+      if (!this.stopped && this.pendingTimerKind !== 'command') {
+        const baseInterval = Math.min(this.pollIntervalMs, EXTERNAL_STATE_POLL_INTERVAL_MS);
+        const delay = this.nextAllowedUpdate > Date.now()
+          ? this.nextAllowedUpdate - Date.now()
+          : baseInterval;
+        this.scheduleNextPoll(delay);
       }
     }
   }

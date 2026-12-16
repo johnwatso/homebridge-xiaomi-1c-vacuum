@@ -95,10 +95,12 @@ If they are on different VLANs or subnets, basic ping may work while miIO still 
 You can test local connectivity outside Homebridge with:
 
 ```bash
+XIAOMI_TOKEN=<token> npm run check:local -- <vacuum-ip> <device-id>
+# or pass the token as an argument:
 npm run check:local -- <vacuum-ip> <token> <device-id>
 ```
 
-Add `--raw` to print the raw MIoT response instead of the human-readable summary.
+Using `XIAOMI_TOKEN` avoids storing the token in shell history or process arguments. Add `--raw` to print the raw MIoT response instead of the human-readable summary.
 
 To trigger the vacuum's locate prompt:
 
